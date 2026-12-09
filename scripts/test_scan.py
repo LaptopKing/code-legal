@@ -62,6 +62,107 @@ class TestCodeLegalScan(unittest.TestCase):
         self.assertNotEqual(proc.returncode, 0)
         self.assertNotIn("Traceback (most recent call last)", proc.stderr)
 
+    def test_false_positive_suppression_and_real_sdk_detection(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="code_legal_fp_") as tmp:
+            repo = Path(tmp)
+            (repo / "src").mkdir()
+            (repo / "tests").mkdir()
+            (repo / "README.md").write_text("Uses playwright and posthog and CONFIDENTIAL\n", encoding="utf-8")
+            (repo / "playwright.config.ts").write_text(
+                'import { defineConfig } from "@playwright/test";\n', encoding="utf-8"
+            )
+            (repo / "tests" / "test_foo.py").write_text(
+                "import posthog\nfrom playwright.sync_api import sync_playwright\n", encoding="utf-8"
+            )
+            (repo / "src" / "math.py").write_text(
+                '"""Segment-wise match."""\namplitude = 2\npat = re.compile(r"\\b(posthog)\\b")\n',
+                encoding="utf-8",
+            )
+            (repo / "src" / "app.ts").write_text(
+                'import amplitude from "@amplitude/analytics-browser";\n',
+                encoding="utf-8",
+            )
+
+            proc = subprocess.run(
+                [sys.executable, str(SCAN_PY), str(repo)],
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            facts = json.loads(Path(proc.stdout.strip().splitlines()[-1]).read_text(encoding="utf-8"))
+            self.assertEqual(len(facts["code_hits"]), 1)
+            self.assertEqual(facts["code_hits"][0]["rule"], "telemetry-sdk")
+            self.assertTrue(facts["code_hits"][0]["where"].startswith("src/app.ts:"))
+
+    def test_node_modules_fallback_and_go_rust_manifests(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="code_legal_deps_") as tmp:
+            repo = Path(tmp)
+            (repo / "package.json").write_text(
+                '{"name":"bun-app","dependencies":{"gpldep":"^1.0.0"}}\n', encoding="utf-8"
+            )
+            (repo / "node_modules" / "gpldep").mkdir(parents=True)
+            (repo / "node_modules" / "gpldep" / "package.json").write_text(
+                '{"name":"gpldep","license":"GPL-3.0"}\n', encoding="utf-8"
+            )
+            (repo / "go.mod").write_text("module example.com/demo\n\ngo 1.22\n", encoding="utf-8")
+            (repo / "rust").mkdir()
+            (repo / "rust" / "Cargo.toml").write_text('[package]\nname="demo"\nlicense = "MIT"\n', encoding="utf-8")
+
+            proc = subprocess.run(
+                [sys.executable, str(SCAN_PY), str(repo)],
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            facts = json.loads(Path(proc.stdout.strip().splitlines()[-1]).read_text(encoding="utf-8"))
+            self.assertEqual(facts["manifests"]["go.mod"]["module"], "example.com/demo")
+            self.assertEqual(facts["manifests"]["go.mod"]["go"], "1.22")
+            self.assertIn("rust/Cargo.toml", facts["manifests"])
+            self.assertEqual(len(facts["dependency_license_risks"]), 1)
+            self.assertEqual(facts["dependency_license_risks"][0]["source"], "node_modules")
+            self.assertEqual(facts["dependency_license_risks"][0]["package"], "gpldep")
+
+    def test_webapp_privacy_routes_and_missing_privacy_gap(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="code_legal_web_") as tmp:
+            repo = Path(tmp)
+            (repo / "src" / "app" / "privacy").mkdir(parents=True)
+            (repo / "src" / "app" / "terms").mkdir(parents=True)
+            (repo / "src" / "app" / "privacy" / "page.tsx").write_text("export default function P(){return null}\n", encoding="utf-8")
+            (repo / "src" / "app" / "terms" / "page.tsx").write_text("export default function T(){return null}\n", encoding="utf-8")
+            (repo / "package.json").write_text('{"name":"web","dependencies":{"next":"15.0.0"}}\n', encoding="utf-8")
+
+            proc = subprocess.run(
+                [sys.executable, str(SCAN_PY), str(repo)],
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            facts = json.loads(Path(proc.stdout.strip().splitlines()[-1]).read_text(encoding="utf-8"))
+            self.assertIn("src/app/privacy/page.tsx", facts["project_files"]["privacy"])
+            self.assertIn("src/app/terms/page.tsx", facts["project_files"]["terms"])
+            self.assertEqual([h for h in facts["code_hits"] if h["rule"] == "missing-privacy-policy"], [])
+
+        with tempfile.TemporaryDirectory(prefix="code_legal_gap_") as tmp2:
+            repo2 = Path(tmp2)
+            (repo2 / "landing").mkdir()
+            (repo2 / "landing" / "index.html").write_text(
+                '<form><input type="email" name="email"></form>\n', encoding="utf-8"
+            )
+            proc2 = subprocess.run(
+                [sys.executable, str(SCAN_PY), str(repo2)],
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            self.assertEqual(proc2.returncode, 0, proc2.stderr)
+            facts2 = json.loads(Path(proc2.stdout.strip().splitlines()[-1]).read_text(encoding="utf-8"))
+            gaps = [h for h in facts2["code_hits"] if h["rule"] == "missing-privacy-policy"]
+            self.assertEqual(len(gaps), 1)
+            self.assertEqual(gaps[0]["where"], "landing/index.html")
+
 
 if __name__ == "__main__":
     unittest.main()

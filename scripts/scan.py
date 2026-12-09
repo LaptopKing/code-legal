@@ -24,6 +24,11 @@ SKIP_DIRS = {
     "target",
     ".cache",
     "coverage",
+    ".agents",
+    "vendor",
+    "third_party",
+    "test-artifacts",
+    "scratch",
 }
 
 CODE_EXTS = {
@@ -39,9 +44,12 @@ CODE_EXTS = {
     ".rb",
     ".php",
     ".sh",
-    ".md",
     ".html",
 }
+
+TEST_DIR_NAMES = {"tests", "__tests__", "test", "e2e", "fixtures", "__fixtures__"}
+RUNTIME_ONLY_RULES = {"telemetry-sdk", "cookie-or-tracking", "scraping-tos-risk", "robots-bypass-hint"}
+WEBAPP_FRAMEWORK_DEPS = {"next", "react", "vue", "svelte", "nuxt", "astro"}
 
 MAX_FILE_BYTES = 512 * 1024
 
@@ -51,7 +59,7 @@ PATTERNS: list[tuple[str, str, str, re.Pattern[str]]] = [
         "med",
         "Analytics/telemetry SDK detected — verify user consent & privacy policy disclosure",
         re.compile(
-            r"\b(posthog|mixpanel|gtag|google-analytics|amplitude|segment|hotjar|sentry\.init|@sentry/)\b",
+            r"(?:@sentry/|@amplitude/|@segment/|\b(?:posthog|mixpanel|gtag|google-analytics|hotjar|sentry\.init|amplitude-js|amplitude\.init|amplitude\.track|analytics-node|segment\.com/analytics)\b)",
             re.IGNORECASE,
         ),
     ),
@@ -116,6 +124,40 @@ def detect_project_files(root: Path) -> dict[str, list[str]]:
             found["privacy"].append(name)
         elif upper.startswith(("TERMS", "TOS")):
             found["terms"].append(name)
+
+    policy_candidates = {
+        "privacy": (
+            "docs/PRIVACY.md",
+            "src/app/privacy/page.tsx",
+            "src/app/privacy/page.jsx",
+            "src/app/privacy/page.ts",
+            "src/app/privacy/page.js",
+            "app/privacy/page.tsx",
+            "app/privacy/page.jsx",
+            "pages/privacy.tsx",
+            "pages/privacy.jsx",
+            "pages/privacy.js",
+            "public/privacy.html",
+        ),
+        "terms": (
+            "docs/TERMS.md",
+            "src/app/terms/page.tsx",
+            "src/app/terms/page.jsx",
+            "src/app/terms/page.ts",
+            "src/app/terms/page.js",
+            "app/terms/page.tsx",
+            "app/terms/page.jsx",
+            "pages/terms.tsx",
+            "pages/terms.jsx",
+            "pages/terms.js",
+            "public/terms.html",
+        ),
+    }
+    for key, rel_paths in policy_candidates.items():
+        for rel in rel_paths:
+            if (root / rel).is_file() and rel not in found[key]:
+                found[key].append(rel)
+
     return found
 
 
@@ -147,15 +189,32 @@ def check_manifests(root: Path) -> dict[str, object]:
             manifests["pyproject.toml"] = {"error": "unreadable"}
 
     cargo = root / "Cargo.toml"
+    cargo_rel = "Cargo.toml"
+    if not cargo.is_file() and (root / "rust" / "Cargo.toml").is_file():
+        cargo = root / "rust" / "Cargo.toml"
+        cargo_rel = "rust/Cargo.toml"
     if cargo.is_file():
         try:
             text = cargo.read_text(encoding="utf-8", errors="replace")
             lic_match = re.search(r'^\s*license(?:-file)?\s*=\s*(.+)$', text, re.MULTILINE)
-            manifests["Cargo.toml"] = {
+            manifests[cargo_rel] = {
                 "license": lic_match.group(1).strip() if lic_match else None,
             }
         except OSError:
-            manifests["Cargo.toml"] = {"error": "unreadable"}
+            manifests[cargo_rel] = {"error": "unreadable"}
+
+    go_mod = root / "go.mod"
+    if go_mod.is_file():
+        try:
+            text = go_mod.read_text(encoding="utf-8", errors="replace")
+            mod_match = re.search(r"^\s*module\s+(\S+)", text, re.MULTILINE)
+            go_ver_match = re.search(r"^\s*go\s+(\S+)", text, re.MULTILINE)
+            manifests["go.mod"] = {
+                "module": mod_match.group(1) if mod_match else None,
+                "go": go_ver_match.group(1) if go_ver_match else None,
+            }
+        except OSError:
+            manifests["go.mod"] = {"error": "unreadable"}
 
     return manifests
 
@@ -207,7 +266,137 @@ def check_dependency_licenses(root: Path) -> list[dict[str, str]]:
         except (OSError, subprocess.SubprocessError, json.JSONDecodeError):
             pass
 
+    pkg_json = root / "package.json"
+    node_modules = root / "node_modules"
+    if pkg_json.is_file() and node_modules.is_dir() and not pkg_lock.is_file():
+        try:
+            pkg_data = json.loads(pkg_json.read_text(encoding="utf-8", errors="replace"))
+            direct_deps: list[str] = []
+            for section in ("dependencies", "optionalDependencies"):
+                sec_val = pkg_data.get(section)
+                if isinstance(sec_val, dict):
+                    direct_deps.extend(sec_val.keys())
+            for dep_name in direct_deps:
+                dep_pkg = node_modules / dep_name / "package.json"
+                if not dep_pkg.is_file():
+                    continue
+                try:
+                    dep_info = json.loads(dep_pkg.read_text(encoding="utf-8", errors="replace"))
+                    lic = str(dep_info.get("license", ""))
+                    if lic and RISKY_DEP_LICENSES.search(lic):
+                        findings.append(
+                            {
+                                "source": "node_modules",
+                                "package": dep_name,
+                                "license": lic,
+                            }
+                        )
+                except (OSError, json.JSONDecodeError):
+                    continue
+        except (OSError, json.JSONDecodeError):
+            pass
+
+    cargo_dir = root if (root / "Cargo.toml").is_file() else (root / "rust" if (root / "rust" / "Cargo.toml").is_file() else None)
+    if cargo_dir is not None and shutil.which("cargo-license"):
+        try:
+            res = subprocess.run(
+                ["cargo-license", "--json"],
+                cwd=str(cargo_dir),
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            if res.returncode == 0:
+                for item in json.loads(res.stdout):
+                    lic = str(item.get("license", ""))
+                    if RISKY_DEP_LICENSES.search(lic):
+                        findings.append(
+                            {
+                                "source": "cargo-license",
+                                "package": str(item.get("name", "")),
+                                "license": lic,
+                            }
+                        )
+        except (OSError, subprocess.SubprocessError, json.JSONDecodeError):
+            pass
+
     return findings[:50]
+
+
+def _is_test_or_fixture_path(rel_path: Path) -> bool:
+    """Return True for test directories, test files, and Playwright config files."""
+    if any(part.lower() in TEST_DIR_NAMES for part in rel_path.parts[:-1]):
+        return True
+    name = rel_path.name.lower()
+    if name.startswith("test_") or name.endswith("_test.py") or name.startswith("playwright.config."):
+        return True
+    return ".test." in name or ".spec." in name
+
+
+def _should_skip_line_for_rule(rule_id: str, line: str) -> bool:
+    """Suppress noisy regex definitions, comments, test runners, and cookie-clearing lines."""
+    stripped = line.strip()
+    if "re.compile(" in line:
+        return True
+    if rule_id in RUNTIME_ONLY_RULES:
+        if stripped.startswith(("#", "//", "/*", "*", '"""', "'''")):
+            return True
+        if rule_id == "scraping-tos-risk" and (
+            "@playwright/test" in line or "ms-playwright" in line or "chrome-linux64" in line
+        ):
+            return True
+        if rule_id == "cookie-or-tracking" and (
+            "max-age=0" in line.lower() or "expires=thu, 01 jan 1970" in line.lower()
+        ):
+            return True
+    return False
+
+
+def check_webapp_privacy_gap(
+    root: Path,
+    project_files: dict[str, list[str]],
+) -> list[dict[str, object]]:
+    """Flag user-facing web apps or email-collecting forms that lack a privacy policy."""
+    if project_files.get("privacy"):
+        return []
+
+    pkg_json = root / "package.json"
+    if pkg_json.is_file():
+        try:
+            data = json.loads(pkg_json.read_text(encoding="utf-8", errors="replace"))
+            deps = data.get("dependencies")
+            if isinstance(deps, dict) and any(k in WEBAPP_FRAMEWORK_DEPS for k in deps):
+                return [
+                    {
+                        "rule": "missing-privacy-policy",
+                        "sev": "med",
+                        "where": "package.json",
+                        "message": "User-facing web app or email-collecting form detected without a privacy policy file or /privacy route",
+                        "excerpt": "Frontend framework dependency detected; privacy: MISSING",
+                    }
+                ]
+        except (OSError, json.JSONDecodeError):
+            pass
+
+    for rel in ("landing/index.html", "index.html"):
+        candidate = root / rel
+        if candidate.is_file():
+            try:
+                html = candidate.read_text(encoding="utf-8", errors="replace").lower()
+                if "<form" in html and 'type="email"' in html:
+                    return [
+                        {
+                            "rule": "missing-privacy-policy",
+                            "sev": "med",
+                            "where": rel,
+                            "message": "User-facing web app or email-collecting form detected without a privacy policy file or /privacy route",
+                            "excerpt": "Email/form collection detected; privacy: MISSING",
+                        }
+                    ]
+            except OSError:
+                continue
+
+    return []
 
 
 def scan_source_files(root: Path) -> tuple[int, list[dict[str, object]]]:
@@ -221,6 +410,9 @@ def scan_source_files(root: Path) -> tuple[int, list[dict[str, object]]]:
             fpath = Path(dirpath) / fname
             if fpath.suffix.lower() not in CODE_EXTS:
                 continue
+            rel_path = fpath.relative_to(root)
+            if _is_test_or_fixture_path(rel_path):
+                continue
             try:
                 if fpath.stat().st_size > MAX_FILE_BYTES:
                     continue
@@ -229,10 +421,10 @@ def scan_source_files(root: Path) -> tuple[int, list[dict[str, object]]]:
                 continue
 
             scanned += 1
-            rel = str(fpath.relative_to(root))
+            rel = str(rel_path)
             for idx, line in enumerate(text.splitlines(), start=1):
                 for rule_id, sev, msg, pat in PATTERNS:
-                    if pat.search(line):
+                    if pat.search(line) and not _should_skip_line_for_rule(rule_id, line):
                         hits.append(
                             {
                                 "rule": rule_id,
@@ -299,6 +491,7 @@ def main() -> int:
     manifests = check_manifests(root)
     dep_risks = check_dependency_licenses(root)
     files_scanned, code_hits = scan_source_files(root)
+    code_hits.extend(check_webapp_privacy_gap(root, project_files))
 
     facts: dict[str, object] = {
         "scope": str(root),
