@@ -399,6 +399,9 @@ def check_webapp_privacy_gap(
     return []
 
 
+_ANY_PATTERN = re.compile("|".join(f"(?:{p.pattern})" for _, _, _, p in PATTERNS), re.IGNORECASE)
+
+
 def scan_source_files(root: Path) -> tuple[int, list[dict[str, object]]]:
     """Walk source files and collect pattern-based legal/compliance leads."""
     scanned = 0
@@ -421,6 +424,8 @@ def scan_source_files(root: Path) -> tuple[int, list[dict[str, object]]]:
                 continue
 
             scanned += 1
+            if not _ANY_PATTERN.search(text):
+                continue
             rel = str(rel_path)
             for idx, line in enumerate(text.splitlines(), start=1):
                 for rule_id, sev, msg, pat in PATTERNS:
