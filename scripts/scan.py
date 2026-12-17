@@ -421,6 +421,25 @@ def check_webapp_privacy_gap(
     return []
 
 
+_IGNORE_COMMENT_RE = re.compile(
+    r"(?:#|//|/\*|<!--)\s*code-legal-ignore(?:\s*:\s*([a-z0-9_-]+(?:\s*,\s*[a-z0-9_-]+)*))?(?:\s|$|\*/|-->)",
+    re.IGNORECASE,
+)
+
+
+def _parse_inline_ignore(line: str) -> tuple[bool, set[str]]:
+    """Return (ignore_all, ignored_rule_ids) for inline code-legal-ignore comments."""
+    if "code-legal-ignore" not in line.lower():
+        return False, set()
+    m = _IGNORE_COMMENT_RE.search(line)
+    if not m:
+        return False, set()
+    raw_rules = m.group(1)
+    if not raw_rules:
+        return True, set()
+    return False, {r.strip().lower() for r in raw_rules.split(",") if r.strip()}
+
+
 _ANY_PATTERN = re.compile("|".join(f"(?:{p.pattern})" for _, _, _, p in PATTERNS), re.IGNORECASE)
 
 
@@ -450,7 +469,12 @@ def scan_source_files(root: Path) -> tuple[int, list[dict[str, object]]]:
                 continue
             rel = str(rel_path)
             for idx, line in enumerate(text.splitlines(), start=1):
+                ignore_all, ignored_rules = _parse_inline_ignore(line)
+                if ignore_all:
+                    continue
                 for rule_id, sev, msg, pat in PATTERNS:
+                    if rule_id in ignored_rules:
+                        continue
                     if pat.search(line) and not _should_skip_line_for_rule(rule_id, line):
                         hits.append(
                             {

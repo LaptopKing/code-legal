@@ -296,6 +296,44 @@ class TestCodeLegalScan(unittest.TestCase):
             self.assertEqual(data2["dependency_license_risks"], [])
             self.assertFalse(any("leak.py" in h["where"] for h in data2["code_hits"]))
 
+    def test_inline_ignore_comments_suppress_findings(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="code_legal_ignore_") as tmp:
+            repo = Path(tmp)
+            (repo / "src").mkdir()
+            (repo / "src" / "suppressed.py").write_text(
+                "import posthog  # code-legal-ignore\n"
+                "from playwright.sync_api import sync_playwright  # code-legal-ignore\n"
+                "# CONFIDENTIAL  # code-legal-ignore\n"
+                "posthog.capture('user-1', 'ev')\n",
+                encoding="utf-8",
+            )
+            (repo / "src" / "suppressed.ts").write_text(
+                "document.cookie = 'a=1'; // code-legal-ignore\n"
+                "import amplitude from '@amplitude/analytics-browser'; /* code-legal-ignore */\n"
+                "set_cookie('b', '2'); posthog.capture('x'); // code-legal-ignore: telemetry-sdk\n"
+                "document.cookie = 'c=3';\n",
+                encoding="utf-8",
+            )
+
+            proc = subprocess.run(
+                [sys.executable, str(SCAN_PY), str(repo), "--json"],
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            facts = json.loads(proc.stdout)
+            hits = facts["code_hits"]
+            where_rule = {(h["where"], h["rule"]) for h in hits}
+            self.assertEqual(
+                where_rule,
+                {
+                    ("src/suppressed.py:4", "telemetry-sdk"),
+                    ("src/suppressed.ts:3", "cookie-or-tracking"),
+                    ("src/suppressed.ts:4", "cookie-or-tracking"),
+                },
+            )
+
 
 if __name__ == "__main__":
     unittest.main()
