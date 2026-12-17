@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import argparse
 import hashlib
 import json
 import os
@@ -10,6 +11,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 SKIP_DIRS = {
@@ -481,24 +483,14 @@ def build_leads_text(facts: dict[str, object]) -> str:
     return "\n".join(lines) + "\n"
 
 
-def main() -> int:
-    scope_arg = sys.argv[1] if len(sys.argv) > 1 else "."
-    root = Path(scope_arg).expanduser().resolve()
-    if not root.is_dir():
-        print(f"Error: directory not found: {root}", file=sys.stderr)
-        return 1
-
-    scope_hash = hashlib.sha1(str(root).encode("utf-8")).hexdigest()[:10]
-    cache_dir = Path.home() / ".cache" / "code-legal" / f"{root.name}-{scope_hash}"
-    cache_dir.mkdir(parents=True, exist_ok=True)
-
+def scan_directory(root: Path) -> dict[str, object]:
+    """Run all deterministic legal/compliance checks on root and return facts."""
     project_files = detect_project_files(root)
     manifests = check_manifests(root)
     dep_risks = check_dependency_licenses(root)
     files_scanned, code_hits = scan_source_files(root)
     code_hits.extend(check_webapp_privacy_gap(root, project_files))
-
-    facts: dict[str, object] = {
+    return {
         "scope": str(root),
         "files_scanned": files_scanned,
         "project_files": project_files,
@@ -507,12 +499,224 @@ def main() -> int:
         "code_hits": code_hits,
     }
 
-    facts_path = cache_dir / "facts.json"
-    leads_path = cache_dir / "leads.txt"
-    facts_path.write_text(json.dumps(facts, indent=2), encoding="utf-8")
-    leads_path.write_text(build_leads_text(facts), encoding="utf-8")
 
-    print(str(facts_path))
+def build_demo_repo(root: Path) -> None:
+    """Populate a realistic sample repo so --demo works with zero setup."""
+    (root / "src").mkdir(parents=True, exist_ok=True)
+    (root / "package.json").write_text(
+        json.dumps(
+            {
+                "name": "acme-saas",
+                "version": "0.1.0",
+                "dependencies": {"next": "15.1.0", "posthog-js": "^1.180.0"},
+            },
+            indent=2,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    (root / "package-lock.json").write_text(
+        json.dumps(
+            {
+                "packages": {
+                    "node_modules/gpl-pdf-kit": {"license": "GPL-3.0"},
+                    "node_modules/mit-util": {"license": "MIT"},
+                }
+            },
+            indent=2,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    (root / "src" / "analytics.ts").write_text(
+        'import posthog from "posthog-js";\n'
+        'export function trackSignup(userId: string) {\n'
+        '  document.cookie = "session=1; path=/";\n'
+        '  posthog.capture("signup", { userId });\n'
+        '}\n',
+        encoding="utf-8",
+    )
+    (root / "src" / "scraper.py").write_text(
+        "# CONFIDENTIAL - internal prototype\n"
+        "from playwright.sync_api import sync_playwright\n"
+        "def fetch_prices(url: str) -> None:\n"
+        "    pass\n",
+        encoding="utf-8",
+    )
+
+
+def format_summary(facts: dict[str, object], use_color: bool = False) -> str:
+    """Format a scannable, structured terminal dashboard for human/CI output."""
+    bold = "\x1b[1m" if use_color else ""
+    dim = "\x1b[2m" if use_color else ""
+    red = "\x1b[31m" if use_color else ""
+    yellow = "\x1b[33m" if use_color else ""
+    green = "\x1b[32m" if use_color else ""
+    cyan = "\x1b[36m" if use_color else ""
+    reset = "\x1b[0m" if use_color else ""
+
+    rule = "─" * 78
+    scope_name = Path(str(facts["scope"])).name or str(facts["scope"])
+    lines: list[str] = [
+        f"{bold}{cyan}CODE-LEGAL{reset} · {scope_name} · {facts['files_scanned']} files scanned",
+        rule,
+    ]
+
+    pfiles: dict[str, list[str]] = facts["project_files"]  # type: ignore[assignment]
+    lines.append(f"{bold}LEGAL FILES{reset}")
+    for key in ("license", "notice", "privacy", "terms"):
+        vals = pfiles.get(key, [])
+        if vals:
+            status = f"{green}OK{reset} ({', '.join(vals)})"
+        else:
+            status = f"{yellow}MISSING{reset}"
+        lines.append(f"  {key:<8} {status}")
+
+    manifests: dict[str, object] = facts["manifests"]  # type: ignore[assignment]
+    lines.append("")
+    lines.append(f"{bold}MANIFESTS{reset}")
+    if manifests:
+        for name, info in manifests.items():
+            lines.append(f"  {name}: {json.dumps(info)}")
+    else:
+        lines.append(f"  {dim}(none detected){reset}")
+
+    dep_risks: list[dict[str, str]] = facts["dependency_license_risks"]  # type: ignore[assignment]
+    lines.append("")
+    lines.append(f"{bold}RISKY DEPENDENCY LICENSES ({len(dep_risks)}){reset}")
+    if dep_risks:
+        for item in dep_risks[:20]:
+            lines.append(
+                f"  {red}[HIGH]{reset} [{item['source']}] {item['package']} -> {item['license']}"
+            )
+        if len(dep_risks) > 20:
+            lines.append(f"  {dim}+{len(dep_risks) - 20} more{reset}")
+    else:
+        lines.append(f"  {green}none{reset}")
+
+    hits: list[dict[str, str]] = facts["code_hits"]  # type: ignore[assignment]
+    sorted_hits = sorted(hits, key=lambda h: (0 if h.get("sev") == "high" else 1, str(h.get("where", ""))))
+    lines.append("")
+    lines.append(f"{bold}CODE & COMPLIANCE LEADS ({len(sorted_hits)}){reset}")
+    if sorted_hits:
+        for idx, hit in enumerate(sorted_hits[:30], start=1):
+            sev = str(hit.get("sev", "med")).upper()
+            sev_color = red if sev == "HIGH" else yellow
+            lines.append(
+                f"  {idx:>2}. {sev_color}[{sev}]{reset} {hit['rule']} @ {hit['where']}"
+            )
+            lines.append(f"      {hit['message']}")
+            lines.append(f"      {dim}{hit['excerpt']}{reset}")
+        if len(sorted_hits) > 30:
+            lines.append(f"  {dim}+{len(sorted_hits) - 30} more{reset}")
+    else:
+        lines.append(f"  {green}none{reset}")
+
+    high_hits = sum(1 for h in hits if h.get("sev") == "high")
+    med_hits = sum(1 for h in hits if h.get("sev") == "med")
+    if high_hits > 0 or len(dep_risks) > 0:
+        verdict = f"{red}FAIL{reset}"
+    elif med_hits > 0:
+        verdict = f"{yellow}REVIEW{reset}"
+    else:
+        verdict = f"{green}PASS{reset}"
+
+    lines.append(rule)
+    lines.append(
+        f"{bold}VERDICT{reset}  {verdict} · {high_hits} high · {len(dep_risks)} risky deps · {med_hits} med"
+    )
+    return "\n".join(lines) + "\n"
+
+
+def evaluate_fail_on(facts: dict[str, object], threshold: str | None) -> tuple[bool, str]:
+    """Return (failed, message) when findings meet or exceed --fail-on threshold."""
+    if threshold is None:
+        return False, ""
+    hits: list[dict[str, str]] = facts["code_hits"]  # type: ignore[assignment]
+    high_hits = sum(1 for h in hits if h.get("sev") == "high")
+    med_hits = sum(1 for h in hits if h.get("sev") == "med")
+    risky_deps = len(facts["dependency_license_risks"])  # type: ignore[arg-type]
+
+    if threshold == "high":
+        failed = high_hits > 0 or risky_deps > 0
+    else:
+        failed = high_hits > 0 or risky_deps > 0 or med_hits > 0
+
+    msg = (
+        f"code-legal gate failed (--fail-on {threshold}): "
+        f"{high_hits} high, {risky_deps} risky deps, {med_hits} med"
+    )
+    return failed, msg
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        description="Deterministic legal, licensing, privacy, and compliance scanner."
+    )
+    parser.add_argument("scope", nargs="?", default=".", help="directory to scan (default: .)")
+    parser.add_argument(
+        "-s",
+        "--summary",
+        action="store_true",
+        help="print a formatted compliance dashboard to stdout",
+    )
+    parser.add_argument(
+        "--demo",
+        action="store_true",
+        help="run a zero-config demo scan on a sample repo and print the dashboard",
+    )
+    parser.add_argument(
+        "--json",
+        action="store_true",
+        help="print facts JSON to stdout",
+    )
+    parser.add_argument(
+        "--fail-on",
+        choices=("high", "med"),
+        default=None,
+        help="exit with code 2 if findings meet or exceed this severity",
+    )
+    parser.add_argument(
+        "--no-color",
+        action="store_true",
+        help="disable ANSI colors in --summary/--demo output",
+    )
+    args = parser.parse_args(argv)
+
+    use_color = (not args.no_color) and sys.stdout.isatty() and ("NO_COLOR" not in os.environ)
+
+    if args.demo:
+        with tempfile.TemporaryDirectory(prefix="code_legal_demo_") as tmp:
+            demo_root = Path(tmp) / "acme-saas"
+            build_demo_repo(demo_root)
+            facts = scan_directory(demo_root)
+    else:
+        root = Path(args.scope).expanduser().resolve()
+        if not root.is_dir():
+            print(f"Error: directory not found: {root}", file=sys.stderr)
+            return 1
+
+        scope_hash = hashlib.sha1(str(root).encode("utf-8")).hexdigest()[:10]
+        cache_dir = Path.home() / ".cache" / "code-legal" / f"{root.name}-{scope_hash}"
+        cache_dir.mkdir(parents=True, exist_ok=True)
+
+        facts = scan_directory(root)
+        facts_path = cache_dir / "facts.json"
+        leads_path = cache_dir / "leads.txt"
+        facts_path.write_text(json.dumps(facts, indent=2), encoding="utf-8")
+        leads_path.write_text(build_leads_text(facts), encoding="utf-8")
+
+    if args.json:
+        print(json.dumps(facts, indent=2))
+    elif args.summary or args.demo:
+        print(format_summary(facts, use_color=use_color), end="")
+    else:
+        print(str(facts_path))
+
+    failed, fail_msg = evaluate_fail_on(facts, args.fail_on)
+    if failed:
+        print(fail_msg, file=sys.stderr)
+        return 2
     return 0
 
 

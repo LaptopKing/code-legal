@@ -163,6 +163,94 @@ class TestCodeLegalScan(unittest.TestCase):
             self.assertEqual(len(gaps), 1)
             self.assertEqual(gaps[0]["where"], "landing/index.html")
 
+    def test_demo_mode_runs_cleanly_and_renders_dashboard(self) -> None:
+        proc = subprocess.run(
+            [sys.executable, str(SCAN_PY), "--demo", "--no-color"],
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        out = proc.stdout
+        self.assertNotIn("\x1b[", out)
+        self.assertIn("CODE-LEGAL", out)
+        self.assertIn("GPL-3.0", out)
+        self.assertIn("missing-privacy-policy", out)
+        self.assertIn("telemetry-sdk", out)
+        self.assertIn("scraping-tos-risk", out)
+        self.assertIn("confidential-marker", out)
+        self.assertIn("VERDICT", out)
+
+    def test_summary_and_json_modes(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="code_legal_cli_") as tmp:
+            repo = Path(tmp)
+            (repo / "LICENSE").write_text("MIT\n", encoding="utf-8")
+            (repo / "app.py").write_text("import posthog\n", encoding="utf-8")
+
+            sum_proc = subprocess.run(
+                [sys.executable, str(SCAN_PY), str(repo), "--summary", "--no-color"],
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            self.assertEqual(sum_proc.returncode, 0, sum_proc.stderr)
+            self.assertIn("CODE-LEGAL", sum_proc.stdout)
+            self.assertIn("OK (LICENSE)", sum_proc.stdout)
+            self.assertIn("telemetry-sdk", sum_proc.stdout)
+
+            json_proc = subprocess.run(
+                [sys.executable, str(SCAN_PY), str(repo), "--json"],
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            self.assertEqual(json_proc.returncode, 0, json_proc.stderr)
+            parsed = json.loads(json_proc.stdout)
+            self.assertEqual(parsed["files_scanned"], 1)
+            self.assertEqual(parsed["project_files"]["license"], ["LICENSE"])
+
+    def test_fail_on_thresholds(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="code_legal_gate_") as tmp:
+            repo = Path(tmp)
+            (repo / "LICENSE").write_text("MIT\n", encoding="utf-8")
+            (repo / "clean.py").write_text("print('hello')\n", encoding="utf-8")
+
+            clean_med = subprocess.run(
+                [sys.executable, str(SCAN_PY), str(repo), "--fail-on", "med"],
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            self.assertEqual(clean_med.returncode, 0, clean_med.stderr)
+
+            (repo / "track.py").write_text("import posthog\n", encoding="utf-8")
+            med_only_high = subprocess.run(
+                [sys.executable, str(SCAN_PY), str(repo), "--fail-on", "high"],
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            self.assertEqual(med_only_high.returncode, 0, med_only_high.stderr)
+
+            med_fails_med = subprocess.run(
+                [sys.executable, str(SCAN_PY), str(repo), "--fail-on", "med"],
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            self.assertEqual(med_fails_med.returncode, 2)
+            self.assertIn("code-legal gate failed", med_fails_med.stderr)
+
+            (repo / "secret.py").write_text("# CONFIDENTIAL\n", encoding="utf-8")
+            high_fails_high = subprocess.run(
+                [sys.executable, str(SCAN_PY), str(repo), "--fail-on", "high"],
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            self.assertEqual(high_fails_high.returncode, 2)
+            self.assertIn("code-legal gate failed", high_fails_high.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()
