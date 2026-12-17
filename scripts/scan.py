@@ -171,11 +171,14 @@ def check_manifests(root: Path) -> dict[str, object]:
     if pkg_json.is_file():
         try:
             data = json.loads(pkg_json.read_text(encoding="utf-8", errors="replace"))
-            manifests["package.json"] = {
-                "license": data.get("license"),
-                "private": data.get("private", False),
-                "has_dependencies": bool(data.get("dependencies")),
-            }
+            if isinstance(data, dict):
+                manifests["package.json"] = {
+                    "license": data.get("license"),
+                    "private": data.get("private", False),
+                    "has_dependencies": bool(data.get("dependencies")),
+                }
+            else:
+                manifests["package.json"] = {"error": "unparseable"}
         except (OSError, json.JSONDecodeError):
             manifests["package.json"] = {"error": "unparseable"}
 
@@ -229,19 +232,20 @@ def check_dependency_licenses(root: Path) -> list[dict[str, str]]:
     if pkg_lock.is_file() and pkg_lock.stat().st_size < 10 * 1024 * 1024:
         try:
             data = json.loads(pkg_lock.read_text(encoding="utf-8", errors="replace"))
-            packages = data.get("packages", {})
-            for pkg_path, info in packages.items():
-                if not isinstance(info, dict):
-                    continue
-                lic = str(info.get("license", ""))
-                if lic and RISKY_DEP_LICENSES.search(lic):
-                    findings.append(
-                        {
-                            "source": "package-lock.json",
-                            "package": pkg_path or "(root)",
-                            "license": lic,
-                        }
-                    )
+            packages = data.get("packages", {}) if isinstance(data, dict) else {}
+            if isinstance(packages, dict):
+                for pkg_path, info in packages.items():
+                    if not isinstance(info, dict):
+                        continue
+                    lic = str(info.get("license", ""))
+                    if lic and RISKY_DEP_LICENSES.search(lic):
+                        findings.append(
+                            {
+                                "source": "package-lock.json",
+                                "package": pkg_path or "(root)",
+                                "license": lic,
+                            }
+                        )
         except (OSError, json.JSONDecodeError):
             pass
 
@@ -255,16 +259,20 @@ def check_dependency_licenses(root: Path) -> list[dict[str, str]]:
                 timeout=15,
             )
             if res.returncode == 0:
-                for item in json.loads(res.stdout):
-                    lic = str(item.get("License", ""))
-                    if RISKY_DEP_LICENSES.search(lic):
-                        findings.append(
-                            {
-                                "source": "pip-licenses",
-                                "package": str(item.get("Name", "")),
-                                "license": lic,
-                            }
-                        )
+                items = json.loads(res.stdout)
+                if isinstance(items, list):
+                    for item in items:
+                        if not isinstance(item, dict):
+                            continue
+                        lic = str(item.get("License", ""))
+                        if RISKY_DEP_LICENSES.search(lic):
+                            findings.append(
+                                {
+                                    "source": "pip-licenses",
+                                    "package": str(item.get("Name", "")),
+                                    "license": lic,
+                                }
+                            )
         except (OSError, subprocess.SubprocessError, json.JSONDecodeError):
             pass
 
@@ -274,16 +282,24 @@ def check_dependency_licenses(root: Path) -> list[dict[str, str]]:
         try:
             pkg_data = json.loads(pkg_json.read_text(encoding="utf-8", errors="replace"))
             direct_deps: list[str] = []
-            for section in ("dependencies", "optionalDependencies"):
-                sec_val = pkg_data.get(section)
-                if isinstance(sec_val, dict):
-                    direct_deps.extend(sec_val.keys())
+            if isinstance(pkg_data, dict):
+                for section in ("dependencies", "optionalDependencies"):
+                    sec_val = pkg_data.get(section)
+                    if isinstance(sec_val, dict):
+                        direct_deps.extend(sec_val.keys())
+            node_modules_root = node_modules.resolve()
             for dep_name in direct_deps:
+                if not isinstance(dep_name, str):
+                    continue
                 dep_pkg = node_modules / dep_name / "package.json"
-                if not dep_pkg.is_file():
+                if dep_pkg.is_symlink() or not dep_pkg.is_file():
                     continue
                 try:
+                    if not dep_pkg.resolve().is_relative_to(node_modules_root):
+                        continue
                     dep_info = json.loads(dep_pkg.read_text(encoding="utf-8", errors="replace"))
+                    if not isinstance(dep_info, dict):
+                        continue
                     lic = str(dep_info.get("license", ""))
                     if lic and RISKY_DEP_LICENSES.search(lic):
                         findings.append(
@@ -309,16 +325,20 @@ def check_dependency_licenses(root: Path) -> list[dict[str, str]]:
                 timeout=15,
             )
             if res.returncode == 0:
-                for item in json.loads(res.stdout):
-                    lic = str(item.get("license", ""))
-                    if RISKY_DEP_LICENSES.search(lic):
-                        findings.append(
-                            {
-                                "source": "cargo-license",
-                                "package": str(item.get("name", "")),
-                                "license": lic,
-                            }
-                        )
+                items = json.loads(res.stdout)
+                if isinstance(items, list):
+                    for item in items:
+                        if not isinstance(item, dict):
+                            continue
+                        lic = str(item.get("license", ""))
+                        if RISKY_DEP_LICENSES.search(lic):
+                            findings.append(
+                                {
+                                    "source": "cargo-license",
+                                    "package": str(item.get("name", "")),
+                                    "license": lic,
+                                }
+                            )
         except (OSError, subprocess.SubprocessError, json.JSONDecodeError):
             pass
 
@@ -366,7 +386,7 @@ def check_webapp_privacy_gap(
     if pkg_json.is_file():
         try:
             data = json.loads(pkg_json.read_text(encoding="utf-8", errors="replace"))
-            deps = data.get("dependencies")
+            deps = data.get("dependencies") if isinstance(data, dict) else None
             if isinstance(deps, dict) and any(k in WEBAPP_FRAMEWORK_DEPS for k in deps):
                 return [
                     {
@@ -413,7 +433,7 @@ def scan_source_files(root: Path) -> tuple[int, list[dict[str, object]]]:
         dirnames[:] = sorted(d for d in dirnames if d not in SKIP_DIRS)
         for fname in sorted(filenames):
             fpath = Path(dirpath) / fname
-            if fpath.suffix.lower() not in CODE_EXTS:
+            if fpath.is_symlink() or fpath.suffix.lower() not in CODE_EXTS:
                 continue
             rel_path = fpath.relative_to(root)
             if _is_test_or_fixture_path(rel_path):

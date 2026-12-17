@@ -251,6 +251,51 @@ class TestCodeLegalScan(unittest.TestCase):
             self.assertEqual(high_fails_high.returncode, 2)
             self.assertIn("code-legal gate failed", high_fails_high.stderr)
 
+    def test_malformed_json_path_traversal_and_symlink_safety(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="code_legal_sec_") as tmp:
+            base = Path(tmp)
+            bad_repo = base / "bad_json"
+            bad_repo.mkdir()
+            (bad_repo / "package.json").write_text("[]\n", encoding="utf-8")
+            (bad_repo / "package-lock.json").write_text("[]\n", encoding="utf-8")
+
+            proc1 = subprocess.run(
+                [sys.executable, str(SCAN_PY), str(bad_repo), "--json"],
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            self.assertEqual(proc1.returncode, 0, proc1.stderr)
+            data1 = json.loads(proc1.stdout)
+            self.assertEqual(data1["manifests"]["package.json"], {"error": "unparseable"})
+            self.assertEqual(data1["dependency_license_risks"], [])
+
+            outside = base / "outside"
+            outside.mkdir()
+            (outside / "package.json").write_text('{"name":"outside","license":"GPL-3.0"}\n', encoding="utf-8")
+            outside_py = base / "outside_secret.py"
+            outside_py.write_text('posthog.capture("user-1", "ev")\n', encoding="utf-8")
+
+            sec_repo = base / "sec_repo"
+            (sec_repo / "node_modules").mkdir(parents=True)
+            (sec_repo / "src").mkdir()
+            (sec_repo / "package.json").write_text(
+                '{"name":"sec","dependencies":{"../../outside":"1.0.0"}}\n',
+                encoding="utf-8",
+            )
+            (sec_repo / "src" / "leak.py").symlink_to(outside_py)
+
+            proc2 = subprocess.run(
+                [sys.executable, str(SCAN_PY), str(sec_repo), "--json"],
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            self.assertEqual(proc2.returncode, 0, proc2.stderr)
+            data2 = json.loads(proc2.stdout)
+            self.assertEqual(data2["dependency_license_risks"], [])
+            self.assertFalse(any("leak.py" in h["where"] for h in data2["code_hits"]))
+
 
 if __name__ == "__main__":
     unittest.main()
