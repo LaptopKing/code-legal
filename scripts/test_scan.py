@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -333,6 +334,55 @@ class TestCodeLegalScan(unittest.TestCase):
                     ("src/suppressed.ts:4", "cookie-or-tracking"),
                 },
             )
+
+    def test_symlinked_manifests_outside_root_ignored_and_unwritable_home_stdout_modes(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="code_legal_sym_") as tmp:
+            base = Path(tmp)
+            outside = base / "outside"
+            outside.mkdir()
+            (outside / "package.json").write_text(
+                json.dumps({"license": "GPL-3.0", "dependencies": {"react": "18.0.0"}}),
+                encoding="utf-8",
+            )
+            (outside / "package-lock.json").write_text(
+                json.dumps({"packages": {"node_modules/bad": {"license": "AGPL-3.0"}}}),
+                encoding="utf-8",
+            )
+            (outside / "index.html").write_text(
+                '<form><input type="email" /></form>',
+                encoding="utf-8",
+            )
+
+            repo = base / "repo"
+            repo.mkdir()
+            (repo / "package.json").symlink_to(outside / "package.json")
+            (repo / "package-lock.json").symlink_to(outside / "package-lock.json")
+            (repo / "index.html").symlink_to(outside / "index.html")
+            (repo / "app.py").write_text("print('ok')\n", encoding="utf-8")
+
+            env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": "/proc/nonexistent"}
+            json_proc = subprocess.run(
+                [sys.executable, str(SCAN_PY), str(repo), "--json"],
+                capture_output=True,
+                text=True,
+                env=env,
+                timeout=30,
+            )
+            self.assertEqual(json_proc.returncode, 0, json_proc.stderr)
+            facts = json.loads(json_proc.stdout)
+            self.assertNotIn("package.json", facts["manifests"])
+            self.assertEqual(facts["dependency_license_risks"], [])
+            self.assertEqual(facts["code_hits"], [])
+
+            sum_proc = subprocess.run(
+                [sys.executable, str(SCAN_PY), str(repo), "--summary", "--no-color"],
+                capture_output=True,
+                text=True,
+                env=env,
+                timeout=30,
+            )
+            self.assertEqual(sum_proc.returncode, 0, sum_proc.stderr)
+            self.assertIn("VERDICT", sum_proc.stdout)
 
 
 if __name__ == "__main__":

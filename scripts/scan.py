@@ -103,6 +103,16 @@ RISKY_DEP_LICENSES = re.compile(
 )
 
 
+def _is_safe_file(path: Path, root: Path) -> bool:
+    """Return True only if path is a regular non-symlink file resolving inside root."""
+    if path.is_symlink() or not path.is_file():
+        return False
+    try:
+        return path.resolve().is_relative_to(root.resolve())
+    except OSError:
+        return False
+
+
 def detect_project_files(root: Path) -> dict[str, list[str]]:
     """Check for standard legal, license, and policy files at repo root."""
     found: dict[str, list[str]] = {
@@ -112,7 +122,7 @@ def detect_project_files(root: Path) -> dict[str, list[str]]:
         "terms": [],
     }
     try:
-        entries = [p.name for p in root.iterdir() if p.is_file()]
+        entries = [p.name for p in root.iterdir() if _is_safe_file(p, root)]
     except OSError:
         return found
 
@@ -157,7 +167,7 @@ def detect_project_files(root: Path) -> dict[str, list[str]]:
     }
     for key, rel_paths in policy_candidates.items():
         for rel in rel_paths:
-            if (root / rel).is_file() and rel not in found[key]:
+            if _is_safe_file(root / rel, root) and rel not in found[key]:
                 found[key].append(rel)
 
     return found
@@ -168,7 +178,7 @@ def check_manifests(root: Path) -> dict[str, object]:
     manifests: dict[str, object] = {}
 
     pkg_json = root / "package.json"
-    if pkg_json.is_file():
+    if _is_safe_file(pkg_json, root):
         try:
             data = json.loads(pkg_json.read_text(encoding="utf-8", errors="replace"))
             if isinstance(data, dict):
@@ -183,7 +193,7 @@ def check_manifests(root: Path) -> dict[str, object]:
             manifests["package.json"] = {"error": "unparseable"}
 
     pyproject = root / "pyproject.toml"
-    if pyproject.is_file():
+    if _is_safe_file(pyproject, root):
         try:
             text = pyproject.read_text(encoding="utf-8", errors="replace")
             lic_match = re.search(r'^\s*license\s*=\s*(.+)$', text, re.MULTILINE)
@@ -195,10 +205,10 @@ def check_manifests(root: Path) -> dict[str, object]:
 
     cargo = root / "Cargo.toml"
     cargo_rel = "Cargo.toml"
-    if not cargo.is_file() and (root / "rust" / "Cargo.toml").is_file():
+    if not _is_safe_file(cargo, root) and _is_safe_file(root / "rust" / "Cargo.toml", root):
         cargo = root / "rust" / "Cargo.toml"
         cargo_rel = "rust/Cargo.toml"
-    if cargo.is_file():
+    if _is_safe_file(cargo, root):
         try:
             text = cargo.read_text(encoding="utf-8", errors="replace")
             lic_match = re.search(r'^\s*license(?:-file)?\s*=\s*(.+)$', text, re.MULTILINE)
@@ -209,7 +219,7 @@ def check_manifests(root: Path) -> dict[str, object]:
             manifests[cargo_rel] = {"error": "unreadable"}
 
     go_mod = root / "go.mod"
-    if go_mod.is_file():
+    if _is_safe_file(go_mod, root):
         try:
             text = go_mod.read_text(encoding="utf-8", errors="replace")
             mod_match = re.search(r"^\s*module\s+(\S+)", text, re.MULTILINE)
@@ -229,7 +239,7 @@ def check_dependency_licenses(root: Path) -> list[dict[str, str]]:
     findings: list[dict[str, str]] = []
 
     pkg_lock = root / "package-lock.json"
-    if pkg_lock.is_file() and pkg_lock.stat().st_size < 10 * 1024 * 1024:
+    if _is_safe_file(pkg_lock, root) and pkg_lock.stat().st_size < 10 * 1024 * 1024:
         try:
             data = json.loads(pkg_lock.read_text(encoding="utf-8", errors="replace"))
             packages = data.get("packages", {}) if isinstance(data, dict) else {}
@@ -249,7 +259,7 @@ def check_dependency_licenses(root: Path) -> list[dict[str, str]]:
         except (OSError, json.JSONDecodeError):
             pass
 
-    if (root / "pyproject.toml").is_file() and shutil.which("pip-licenses"):
+    if _is_safe_file(root / "pyproject.toml", root) and shutil.which("pip-licenses"):
         try:
             res = subprocess.run(
                 ["pip-licenses", "--format=json"],
@@ -278,7 +288,7 @@ def check_dependency_licenses(root: Path) -> list[dict[str, str]]:
 
     pkg_json = root / "package.json"
     node_modules = root / "node_modules"
-    if pkg_json.is_file() and node_modules.is_dir() and not pkg_lock.is_file():
+    if _is_safe_file(pkg_json, root) and node_modules.is_dir() and not _is_safe_file(pkg_lock, root):
         try:
             pkg_data = json.loads(pkg_json.read_text(encoding="utf-8", errors="replace"))
             direct_deps: list[str] = []
@@ -314,7 +324,11 @@ def check_dependency_licenses(root: Path) -> list[dict[str, str]]:
         except (OSError, json.JSONDecodeError):
             pass
 
-    cargo_dir = root if (root / "Cargo.toml").is_file() else (root / "rust" if (root / "rust" / "Cargo.toml").is_file() else None)
+    cargo_dir = (
+        root
+        if _is_safe_file(root / "Cargo.toml", root)
+        else (root / "rust" if _is_safe_file(root / "rust" / "Cargo.toml", root) else None)
+    )
     if cargo_dir is not None and shutil.which("cargo-license"):
         try:
             res = subprocess.run(
@@ -383,7 +397,7 @@ def check_webapp_privacy_gap(
         return []
 
     pkg_json = root / "package.json"
-    if pkg_json.is_file():
+    if _is_safe_file(pkg_json, root):
         try:
             data = json.loads(pkg_json.read_text(encoding="utf-8", errors="replace"))
             deps = data.get("dependencies") if isinstance(data, dict) else None
@@ -402,7 +416,7 @@ def check_webapp_privacy_gap(
 
     for rel in ("landing/index.html", "index.html"):
         candidate = root / rel
-        if candidate.is_file():
+        if _is_safe_file(candidate, root):
             try:
                 html = candidate.read_text(encoding="utf-8", errors="replace").lower()
                 if "<form" in html and 'type="email"' in html:
@@ -740,15 +754,19 @@ def main(argv: list[str] | None = None) -> int:
             print(f"Error: directory not found: {root}", file=sys.stderr)
             return 1
 
+        facts = scan_directory(root)
         scope_hash = hashlib.sha1(str(root).encode("utf-8")).hexdigest()[:10]
         cache_dir = Path.home() / ".cache" / "code-legal" / f"{root.name}-{scope_hash}"
-        cache_dir.mkdir(parents=True, exist_ok=True)
-
-        facts = scan_directory(root)
         facts_path = cache_dir / "facts.json"
         leads_path = cache_dir / "leads.txt"
-        facts_path.write_text(json.dumps(facts, indent=2), encoding="utf-8")
-        leads_path.write_text(build_leads_text(facts), encoding="utf-8")
+        try:
+            cache_dir.mkdir(parents=True, exist_ok=True)
+            facts_path.write_text(json.dumps(facts, indent=2), encoding="utf-8")
+            leads_path.write_text(build_leads_text(facts), encoding="utf-8")
+        except OSError as exc:
+            if not (args.json or args.summary):
+                print(f"Error: unable to write cache directory {cache_dir}: {exc}", file=sys.stderr)
+                return 1
 
     if args.json:
         print(json.dumps(facts, indent=2))
